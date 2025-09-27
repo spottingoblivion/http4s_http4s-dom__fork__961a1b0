@@ -36,14 +36,59 @@ import org.scalajs.dom.WebSocket
 import scodec.bits.ByteVector
 
 import scala.scalajs.js
+import scala.concurrent.duration._
+import java.util.concurrent.TimeoutException
 
 final class WSException private[dom] (
     private[dom] val reason: String
 ) extends RuntimeException(reason)
 
+/**
+ * WebSocket client for browser environments with built-in timeout handling
+ * to prevent infinite waiting scenarios.
+ * 
+ * Example usage:
+ * {{{
+ * // Using default timeouts
+ * val client = WSClient[IO]
+ * 
+ * // Using custom timeouts
+ * val customClient = WSClient[IO](WSClient.Config(
+ *   closeTimeout = 10.seconds,
+ *   connectionTimeout = 5.seconds,
+ *   receiveTimeout = Some(60.seconds)
+ * ))
+ * 
+ * // Connect and handle timeouts
+ * customClient.connectHighLevel(request).use { conn =>
+ *   // Connection will timeout if not established within connectionTimeout
+ *   // Receives will timeout if receiveTimeout is set
+ *   // Close operations will timeout after closeTimeout
+ *   conn.send(WSFrame.Text("Hello")) *>
+ *   conn.receive.flatMap {
+ *     case Some(frame) => IO.println(s"Received: $frame")
+ *     case None => IO.println("Connection closed")
+ *   }
+ * }
+ * }}}
+ */
 object WSClient {
 
-  def apply[F[_]](implicit F: Async[F]): WSClient[F] = new WSClient[F] {
+  /**
+   * Configuration for WebSocket client with timeout settings
+   * @param closeTimeout Maximum time to wait for a websocket to close gracefully (default: 30s)
+   * @param connectionTimeout Maximum time to wait for connection establishment (default: 10s)
+   * @param receiveTimeout Optional maximum time to wait for receiving messages (default: None - no timeout)
+   */
+  case class Config(
+    closeTimeout: FiniteDuration = 30.seconds,
+    connectionTimeout: FiniteDuration = 10.seconds,
+    receiveTimeout: Option[FiniteDuration] = None
+  )
+
+  def apply[F[_]](implicit F: Async[F]): WSClient[F] = apply(Config())
+
+  def apply[F[_]](config: Config)(implicit F: Async[F]): WSClient[F] = new WSClient[F] {
     def connectHighLevel(request: WSRequest): Resource[F, WSConnection[F]] =
       for {
         dispatcher <- Dispatcher[F]
@@ -83,7 +128,10 @@ object WSClient {
             ws.onclose = e =>
               dispatcher.unsafeRunAndForget(
                 F.delay(println("closed")) *> messages.offer(None) *> close.complete(e))
-          }
+          }.timeoutTo(
+            config.connectionTimeout,
+            F.raiseError(new TimeoutException(s"WebSocket connection timed out after ${config.connectionTimeout}"))
+          )
         } {
           case (ws, exitCase) =>
             val reason = exitCase match {
@@ -103,6 +151,7 @@ object WSClient {
                 Some("canceled")
             }
 
+            // Add timeout to close operation to prevent infinite waiting
             F.async_[CloseEvent] { cb =>
               ws.onerror = e => cb(Left(js.JavaScriptException(e)))
               ws.onclose = e => cb(Right(e))
@@ -110,14 +159,34 @@ object WSClient {
                 case Some(reason) => ws.close(1000, reason)
                 case None => ws.close(1000)
               }
-            }.flatMap(close.complete(_)) *> messages.offer(None)
+            }.timeoutTo(
+              config.closeTimeout,
+              // On timeout, force close the websocket and complete with a synthetic close event
+              F.delay {
+                println(s"WebSocket close timed out after ${config.closeTimeout}, forcing close")
+                // Force the websocket to close state if still connecting or open
+                if (ws.readyState == WebSocket.CONNECTING || ws.readyState == WebSocket.OPEN) {
+                  try {
+                    ws.close(1006, "Close timeout - forced closure")
+                  } catch {
+                    case _: Throwable => // Ignore errors during forced close
+                  }
+                }
+                // Return a synthetic close event indicating abnormal closure
+                new CloseEvent("close", new js.Object {
+                  val code = 1006 // Abnormal closure
+                  val reason = "Close timeout - forced closure"
+                  val wasClean = false
+                }.asInstanceOf[js.Dynamic].asInstanceOf[org.scalajs.dom.CloseEventInit])
+              }
+            ).flatMap(close.complete(_)) *> messages.offer(None)
         }
       } yield new WSConnection[F] {
 
         def closeFrame: Deferred[F, WSFrame.Close] = closeF
 
         def receive: F[Option[WSDataFrame]] =
-          drained
+          val baseReceive = drained
             .get
             .race(messages.take.flatMap[Option[WSDataFrame]] {
               case None => drained.complete(()).as(none)
@@ -136,6 +205,19 @@ object WSClient {
             .race(error.get.rethrow)
             .map(_.merge)
 
+          // Apply receive timeout if configured
+          config.receiveTimeout match {
+            case Some(timeout) =>
+              baseReceive.timeoutTo(
+                timeout,
+                F.delay {
+                  println(s"WebSocket receive timed out after $timeout")
+                  none[WSDataFrame]
+                }
+              )
+            case None => baseReceive
+          }
+
         def send(wsf: WSDataFrame): F[Unit] = errorOr {
           println("send msg")
           wsf match {
@@ -146,8 +228,40 @@ object WSClient {
           }
         }
 
-        def sendClose(reason: String): F[Unit] =
-          F.raiseError(new UnsupportedOperationException)
+        def sendClose(reason: String): F[Unit] = errorOr {
+          F.async_[Unit] { cb =>
+            // Check if websocket is already closed
+            if (ws.readyState == WebSocket.CLOSED) {
+              cb(Right(()))
+            } else {
+              // Set up handlers for close completion
+              val closeHandler: js.Function1[CloseEvent, Unit] = _ => cb(Right(()))
+              val errorHandler: js.Function1[js.Any, Unit] = e => cb(Left(js.JavaScriptException(e)))
+              
+              ws.addEventListener("close", closeHandler)
+              ws.addEventListener("error", errorHandler)
+              
+              // Initiate close with reason
+              try {
+                ws.close(1000, reason.take(123)) // Ensure reason fits in 123 bytes
+              } catch {
+                case e: Throwable => cb(Left(e))
+              }
+            }
+          }.timeoutTo(
+            config.closeTimeout,
+            F.delay {
+              println(s"sendClose timed out after ${config.closeTimeout}, forcing close")
+              if (ws.readyState != WebSocket.CLOSED) {
+                try {
+                  ws.close(1006, "Close timeout")
+                } catch {
+                  case _: Throwable => () // Ignore errors
+                }
+              }
+            }
+          )
+        }
 
         private def errorOr(fu: F[Unit]): F[Unit] = error.tryGet.flatMap {
           case Some(error) => F.rethrow[Unit, Throwable](error.pure.widen)
@@ -158,6 +272,37 @@ object WSClient {
           wsfs.foldMapM(send(_))
 
         def subprocotol: Option[String] = Option(ws.protocol).filter(_.nonEmpty)
+
+        /**
+         * Check if the websocket connection is healthy (not in closing/closed state).
+         * This can be used to monitor connection health and detect stuck connections.
+         * 
+         * @return true if the connection is OPEN or CONNECTING, false otherwise
+         */
+        def isHealthy: F[Boolean] = F.delay {
+          ws.readyState == WebSocket.OPEN || ws.readyState == WebSocket.CONNECTING
+        }
+
+        /**
+         * Force close the websocket connection immediately without waiting.
+         * This method should be used as a last resort when normal close operations
+         * are not responding or timing out.
+         * 
+         * Unlike sendClose, this method:
+         * - Does not wait for acknowledgment
+         * - Does not respect the closeTimeout
+         * - Uses error code 1006 (Abnormal Closure)
+         * - Ignores any errors that occur during the close attempt
+         */
+        def forceClose: F[Unit] = F.delay {
+          if (ws.readyState != WebSocket.CLOSED) {
+            try {
+              ws.close(1006, "Forced closure")
+            } catch {
+              case _: Throwable => () // Ignore any errors during force close
+            }
+          }
+        }
       }
   }
 
